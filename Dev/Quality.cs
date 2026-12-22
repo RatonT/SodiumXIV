@@ -24,7 +24,7 @@ public sealed partial class Plugin
     private Configuration quality = new();
     private bool applyNrDlss;
     private bool fixedScale=true,applyQuality,antiLag2,earlyWait;
-    private int mvScale,mode,preset,reflexMode,superResolution;
+    private int mvScale,mode,preset,reflexMode,superResolution,radeonSr;
     private float scale=66.7f,sharp;
     private XeScale xeDraft=XeScale.Default;
     private XeScale SavedXe=>XeScale.From(quality.XeSpatialMode,quality.XeSpatialPercent,quality.XeSpatialLock,quality.XeSpatialSharpness);
@@ -116,7 +116,7 @@ public sealed partial class Plugin
             }
             FinishSettings(fg);
             if(applyQuality)ApplyQualityChanges();
-            fg?.UpdateXe(!NrOwnsDlss() && quality.ForceXeSS,dlss?.HooksOk==true,SavedXe);
+            fg?.UpdateUpscaler(!NrOwnsDlss() && quality.ForceXeSS,dlss?.HooksOk==true,SavedXe,quality.UseFsr4);
             // Pre-SR TargetW is the dynamic render width. Anchor limits to
             // display pixels so a varying render scale cannot churn NR buffers.
             fg?.CheckBudget(nrRouted?standalone:null,dlss?.Status.OutputW??0,quality.AllowNrRelief,snapshot.ModelUs,LightEnabled&&fullPanel!=null);
@@ -178,6 +178,10 @@ public sealed partial class Plugin
         quality.CustomScalePercent=scale;
         if(!applyNrDlss){
             if(fg is {Rtx:false,NeedsXeAttention:true}&&xeDraft!=SavedXe)fg.RetryXe();
+            if(fg is {AdapterReady:true,Radeon:true}&&quality.UseFsr4!=(radeonSr==1)){
+                quality.UseFsr4=radeonSr==1;
+                fg.RetryXe();
+            }
             quality.XeSpatialMode=xeDraft.Mode;
             quality.XeSpatialPercent=xeDraft.Percent;
             quality.XeSpatialLock=xeDraft.Locked;
@@ -242,7 +246,12 @@ public sealed partial class Plugin
 
     private void DrawSpatialOptions(FrameGeneration gen){
         int selected=xeDraft.Mode;
-        Choice("质量模式",["跟随游戏","XeSS AA · 100%","超高质量+ · 76.9%","超高质量 · 66.7%",
+        bool fsr=gen.Radeon&&radeonSr==1;
+        string aaLabel=fsr
+            ?(gen.FsrProviderVersion.StartsWith("3.",StringComparison.Ordinal)?"FSR 3.1 AA · 100%":
+              gen.FsrProviderVersion.StartsWith("4.",StringComparison.Ordinal)?"FSR 4 AA · 100%":"FSR AA · 100%")
+            :"XeSS AA · 100%";
+        Choice("质量模式",["跟随游戏",aaLabel,"超高质量+ · 76.9%","超高质量 · 66.7%",
             "质量 · 58.8%","平衡 · 50%","性能 · 43.5%","超级性能 · 33.3%","自定义"],ref selected);
         xeDraft=xeDraft with{Mode=selected};
         float percent=selected is 0 or XeScale.Custom?xeDraft.Percent:xeDraft.Ratio*100;
@@ -255,7 +264,7 @@ public sealed partial class Plugin
             Row("动态分辨率");
             if(Switch("锁定比例",ref locked))xeDraft=xeDraft with{Locked=locked};
         }
-        Row("CAS 锐化");
+        Row(fsr?"RCAS 锐化":"CAS 锐化");
         float amount=xeDraft.Sharpness*100;
         ImGui.SetNextItemWidth(-1);
         if(ValueSlider("##xeCas",ref amount,0,100,$"{amount:F0}%"))xeDraft=xeDraft with{Sharpness=amount/100};
@@ -270,9 +279,18 @@ public sealed partial class Plugin
         if(!gen.AdapterReady)ImGui.TextUnformatted("正在识别显卡…");
         else if(gen.Rtx&&nrRouted)ImGui.TextUnformatted("DLSS · NR 接管（暂停 XeSS）");
         else if(gen.Rtx)Segments("sr",["DLSS","XeSS"],ref superResolution);
+        else if(gen.Radeon){
+            string fsrLabel=gen.FsrProviderVersion.StartsWith("3.",StringComparison.Ordinal)?"FSR 3.1":
+                gen.FsrProviderVersion.StartsWith("4.",StringComparison.Ordinal)?"FSR 4":"FSR 4 / 3.1";
+            Segments("radeonSr",["XeSS",fsrLabel],ref radeonSr);
+            if(ImGui.IsItemHovered())ImGui.SetTooltip("RDNA 4 启用 FSR 4，旧卡回退 FSR 3.1");
+        }
         else ImGui.TextUnformatted("XeSS");
         DrawDlssOptions(gen,false);
-        if(!nrRouted&&gen.AdapterReady&&FrameGeneration.ChooseXe(superResolution==1,gen.Rtx)&&!gen.Runtimes.XeSr.Installed){
+        bool wantFsr4=gen.AdapterReady&&gen.Radeon&&radeonSr==1;
+        if(wantFsr4&&!gen.Runtimes.FsrSr.Installed){
+            if(ImGui.Button("前往安装 FSR 超分")){page=2;Refresh();}
+        }else if(!wantFsr4&&!nrRouted&&gen.AdapterReady&&FrameGeneration.ChooseXe(superResolution==1,gen.Rtx)&&!gen.Runtimes.XeSr.Installed){
             if(ImGui.Button("前往安装 XeSS 超分")){page=2;Refresh();}
         }
         if(gen.NeedsXeAttention||((nrRouted||!quality.ForceXeSS)&&gen.DlssPending)){
@@ -301,7 +319,7 @@ public sealed partial class Plugin
         ImGui.SameLine();
         if(ImGui.Button("恢复默认",new System.Numerics.Vector2(Em*7,Em*1.95f))){
             if(!gen.Rtx)xeDraft=XeScale.Default;
-            earlyWait=antiLag2=true;reflexMode=(int)ReflexMode.On;superResolution=mvScale=mode=preset=0;fixedScale=true;sharp=0;scale=66.7f;applyQuality=true;
+            earlyWait=antiLag2=true;reflexMode=(int)ReflexMode.On;superResolution=radeonSr=mvScale=mode=preset=0;fixedScale=true;sharp=0;scale=66.7f;applyQuality=true;
         }
         bool dirty=QualityEdited;
         if(dirty&&!applyQuality){

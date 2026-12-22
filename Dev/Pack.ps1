@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidatePattern('^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')]
     [string]$ReleaseTag,
     [switch]$WithSodiumLight
@@ -101,7 +101,7 @@ if ($WithSodiumLight) {
 } else {
     Copy-Item "$root\obj\SodiumLight\reshade\LICENSE.md" "$stage\ReShade-SDK-LICENSE.md"
 }
-$forbidden=@($amd,'nvngx_dlss.dll','libxess.dll','libxess_fg.dll','libxell.dll')
+$forbidden=@($amd,'amd_fidelityfx_loader_dx12.dll','amd_fidelityfx_upscaler_dx12.dll','nvngx_dlss.dll','libxess.dll','libxess_fg.dll','libxell.dll')
 if(Get-ChildItem $stage -Recurse -File | Where-Object Name -In $forbidden){throw "Vendor runtime found in plugin package"}
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
 & (Join-Path $root "../scripts/check-package.ps1") -Path $zip

@@ -11,7 +11,7 @@ public sealed partial class Plugin
     private (GraphicsPreset Desired,GraphicsPreset Previous)? pendingPreset;
     private bool QualityEdited=>xeDraft!=SavedXe||mvScale!=(int)quality.MvScale||earlyWait!=quality.EarlyFrameWait||
         antiLag2!=quality.AntiLag2||quality.Mode!=Modes[mode]||quality.Preset!=Presets[preset]||quality.LockResolution!=fixedScale||
-        quality.ForceXeSS!=(superResolution==1)||quality.Reflex!=(ReflexMode)reflexMode||
+        quality.ForceXeSS!=(superResolution==1)||(fg?.Radeon==true&&quality.UseFsr4!=(radeonSr==1))||quality.Reflex!=(ReflexMode)reflexMode||
         Math.Abs(quality.Sharpness*100-sharp)>.01f||Math.Abs(quality.CustomScalePercent-scale)>.01f;
 
     private PresetDevice DeviceForPreset(FrameGeneration gen)=>new(gen.AdapterName,gen.Rtx,quality.PreferFlip,
@@ -71,6 +71,7 @@ public sealed partial class Plugin
         mvScale=(int)p.Motion;
         xeDraft=p.Spatial;
         superResolution=p.ForceXeSS?1:0;
+        radeonSr=quality.UseFsr4?1:0;
         earlyWait=p.EarlyWait;
         antiLag2=p.AntiLag;
         reflexMode=(int)p.Reflex;
@@ -90,7 +91,10 @@ public sealed partial class Plugin
         if(usesNr&&p.Nr==null&&p.ForceXeSS&&!quality.ForceXeSS)return "NR 正在接管 DLSS，请先停用 NR。";
         if(!resolutionOnly&&gen.BudgetBlocked&&p.Output.Generation)return "显存保护中，暂不能开启补帧。";
         library=true;
-        if(FrameGeneration.ChooseXe(p.ForceXeSS,gen.Rtx)&&!usesNr&&!gen.Runtimes.XeSr.Installed)
+        bool useFsr4=Fsr4Route.WantFsr4(gen.Radeon,quality.UseFsr4,FrameGeneration.ChooseXe(p.ForceXeSS,gen.Rtx)&&!usesNr);
+        if(useFsr4&&!gen.Runtimes.FsrSr.Installed)
+            return "需要 FSR 超分运行库。";
+        if(!useFsr4&&FrameGeneration.ChooseXe(p.ForceXeSS,gen.Rtx)&&!usesNr&&!gen.Runtimes.XeSr.Installed)
             return "需要 XeSS 超分运行库。";
         if(resolutionOnly){library=false;return "";}
         var target=p.Output.Mode;
@@ -168,8 +172,11 @@ public sealed partial class Plugin
         visible=true;page=PresetPage;
     }
 
-    private static string PresetResolution(GraphicsPreset p,bool rtx){
-        if(!rtx||p.ForceXeSS)return (!rtx?p.XeMode==1:p.Mode==DlssMode.Dlaa)?"XeSS AA":"XeSS";
+    private static string PresetResolution(GraphicsPreset p,bool rtx,bool radeon=false,bool useFsr4=false,string fsrVersion=""){
+        if(!rtx||p.ForceXeSS){
+            bool aa=!rtx?p.XeMode==1:p.Mode==DlssMode.Dlaa;
+            return Fsr4Route.PresetEngineLabel(radeon&&!rtx,useFsr4,fsrVersion,aa);
+        }
         string engine=p.Mode==DlssMode.Dlaa?"DLAA":"DLSS";
         return engine+" · "+(p.Model switch{
             PresetOverride.Game=>"跟随游戏模型",PresetOverride.NvidiaDefault=>"NVIDIA 推荐模型",_=>"Preset "+p.Model
@@ -233,7 +240,7 @@ public sealed partial class Plugin
         bool matches=PresetMatches(gen,p);
         ImGui.Spacing();
         ImGui.TextColored(matches?Mint:Subtle,$"{(matches?"使用中":"预览")} · {p.Name}");
-        Row("超分模型");ImGui.TextColored(Mint,PresetResolution((p.Nr?.Enabled??nrRouted)?p with{ForceXeSS=false}:p,gen.Rtx));
+        Row("超分模型");ImGui.TextColored(Mint,PresetResolution((p.Nr?.Enabled??nrRouted)?p with{ForceXeSS=false}:p,gen.Rtx,gen.Radeon,quality.UseFsr4,gen.FsrProviderVersion));
         Row("渲染比例");ImGui.TextUnformatted(PresetSize(p,device));
         Row("补帧");ImGui.TextUnformatted(PresetGeneration(o,builtIn&&device.Gpu!=PresetGpu.OtherRtx));
         Row("帧率");ImGui.TextUnformatted(PresetCap(o));

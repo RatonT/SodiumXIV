@@ -8,9 +8,21 @@
 #include <atomic>
 #include <memory>
 #include <cmath>
+#include <cstring>
+#include <cwchar>
 #include <string>
 #include <thread>
 #include "../obj/XeSS/inc/xess/xess_d3d12.h"
+// Combo.cpp unity-builds Bridge.cpp (which includes FFXIVRender's older ffx_api.h)
+// together with Xe.cpp. Guard the v2.4.0 upscaler headers so FpXe.dll and Test.exe
+// build with full FSR 4/3.1 support while Combo.cpp avoids duplicate ffx_api definitions.
+#ifndef FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12
+#define XE_FSR_UPSCALE 1
+#include "../obj/XeSS/inc/ffx/api/include/dx12/ffx_api_dx12.h"
+#include "../obj/XeSS/inc/ffx/upscalers/include/ffx_upscale.h"
+#else
+#define XE_FSR_UPSCALE 0
+#endif
 using Microsoft::WRL::ComPtr;
 #define API extern "C" __declspec(dllexport)
 #define HR(call) do{auto code=(call);if(FAILED(code))return -__LINE__;}while(0)
@@ -30,8 +42,30 @@ struct Layout{
     UINT W,H,w,h;
     DXGI_FORMAT color,out;
     xess_quality_settings_t quality;
+    bool fsr;
     bool operator==(const Layout&)const=default;
 };
+struct XeCamera {
+    float nearPlane=0.1f,farPlane=1000.f,fovY=1.f;
+};
+static thread_local XeCamera frameCam{};
+API void setXeCameraV1(float nearPlane,float farPlane,float fovY){
+    frameCam={};
+    if(std::isfinite(nearPlane)&&nearPlane>1e-4f&&nearPlane<100.f)frameCam.nearPlane=nearPlane;
+    if(std::isfinite(farPlane)&&farPlane>frameCam.nearPlane&&farPlane<=1e6f)frameCam.farPlane=farPlane;
+    if(std::isfinite(fovY)&&fovY>0.05f&&fovY<3.10f)frameCam.fovY=fovY;
+}
+static bool isFsrLoaderPath(const wchar_t* path){
+    if(!path)return false;
+    const wchar_t* s1=wcsrchr(path,L'\\');
+    const wchar_t* s2=wcsrchr(path,L'/');
+    const wchar_t* base=s1&&s2?(s1>s2?s1+1:s2+1):s1?s1+1:s2?s2+1:path;
+    return _wcsicmp(base,L"amd_fidelityfx_loader_dx12.dll")==0;
+}
+static bool isLdrColor(DXGI_FORMAT c){
+    return c==DXGI_FORMAT_R8G8B8A8_UNORM||c==DXGI_FORMAT_B8G8R8A8_UNORM||
+        c==DXGI_FORMAT_B8G8R8X8_UNORM||c==DXGI_FORMAT_R10G10B10A2_UNORM;
+}
 struct Xe{
     Layout size{};
     ComPtr<ID3D11Device5> dev;
@@ -52,6 +86,14 @@ struct Xe{
     decltype(&xessD3D12Execute) execute{};
     decltype(&xessDestroyContext) destroy{};
     decltype(&xessSetVelocityScale) setScale{};
+#if XE_FSR_UPSCALE
+    HMODULE ffxUpscaler{};
+    ffxContext ffxCtx{};
+    PfnFfxDestroyContext ffxDestroy{};
+    PfnFfxDispatch ffxDispatch{};
+#endif
+    char providerVersion[32]{};
+    LARGE_INTEGER qpcFreq{},lastQpc{};
     UINT64 frame{};
     UINT prevW{},prevH{};
     float vx{},vy{};
@@ -64,17 +106,45 @@ struct Xe{
             if(ev&&SUCCEEDED(timeline->SetEventOnCompletion(frame*2,ev)))WaitForSingleObject(ev,INFINITE);
             if(ev)CloseHandle(ev);
         }
+#if XE_FSR_UPSCALE
+        if(ffxCtx&&ffxDestroy)ffxDestroy(&ffxCtx,nullptr);
+#endif
         if(model&&destroy)destroy(model);
         if(dll)FreeLibrary(dll);
+#if XE_FSR_UPSCALE
+        if(ffxUpscaler)FreeLibrary(ffxUpscaler);
+#endif
     }
     int init(){
-        dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if(!dll)return -__LINE__;
         decltype(&xessD3D12CreateContext) create{};
         decltype(&xessD3D12Init) setup{};
+#if XE_FSR_UPSCALE
+        PfnFfxCreateContext ffxCreate{};
+        PfnFfxQuery ffxQuery{};
+#endif
+        if(size.fsr){
+#if XE_FSR_UPSCALE
+            auto sep=path.find_last_of(L"\\/");
+            std::wstring up=(sep==std::wstring::npos?L"":path.substr(0,sep+1))+L"amd_fidelityfx_upscaler_dx12.dll";
+            ffxUpscaler=LoadLibraryExW(up.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if(!ffxUpscaler||!dll)return -__LINE__;
+            ffxCreate=reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(dll,"ffxCreateContext"));
+            ffxDestroy=reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(dll,"ffxDestroyContext"));
+            ffxQuery=reinterpret_cast<PfnFfxQuery>(GetProcAddress(dll,"ffxQuery"));
+            ffxDispatch=reinterpret_cast<PfnFfxDispatch>(GetProcAddress(dll,"ffxDispatch"));
+            if(!ffxCreate||!ffxDestroy||!ffxQuery||!ffxDispatch)return -__LINE__;
+#else
+            return -1002;
+#endif
+        }else{
+            dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if(!dll)return -__LINE__;
 #define FN(v,f) v=reinterpret_cast<decltype(v)>(GetProcAddress(dll,#f));if(!v)return -__LINE__
-        FN(create,xessD3D12CreateContext);FN(setup,xessD3D12Init);FN(execute,xessD3D12Execute);
-        FN(destroy,xessDestroyContext);FN(setScale,xessSetVelocityScale);
+            FN(create,xessD3D12CreateContext);FN(setup,xessD3D12Init);FN(execute,xessD3D12Execute);
+            FN(destroy,xessDestroyContext);FN(setScale,xessSetVelocityScale);
+#undef FN
+        }
         ComPtr<IDXGIDevice> dx;ComPtr<IDXGIAdapter> adapter;
         HR(dev.As(&dx));HR(dx->GetAdapter(&adapter));
         HR(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&gpu)));
@@ -85,15 +155,50 @@ struct Xe{
         auto hr=dev->OpenSharedFence(handle,IID_PPV_ARGS(&sync));CloseHandle(handle);HR(hr);
         for(auto& a:slot)HR(gpu->CreateCommandAllocator(q.Type,IID_PPV_ARGS(&a)));
         HR(gpu->CreateCommandList(0,q.Type,slot[0].Get(),nullptr,IID_PPV_ARGS(&cmd)));HR(cmd->Close());
-        XE(create(gpu.Get(),&model));
-        auto [W,H,w,h,color,out,quality]=size;
-        xess_d3d12_init_params_t settings{};
-        settings.outputResolution={W,H};
-        settings.qualitySetting=quality;
-        settings.initFlags=XESS_INIT_FLAG_INVERTED_DEPTH;
-        if(color==DXGI_FORMAT_R8G8B8A8_UNORM||color==DXGI_FORMAT_B8G8R8A8_UNORM||color==DXGI_FORMAT_B8G8R8X8_UNORM)
-            settings.initFlags|=XESS_INIT_FLAG_LDR_INPUT_COLOR;
-        XE(setup(model,&settings));
+        auto [W,H,w,h,color,out,quality,fsr]=size;
+        if(fsr){
+#if XE_FSR_UPSCALE
+            ffxCreateBackendDX12Desc backend{};
+            backend.header.type=FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+            backend.device=gpu.Get();
+            ffxCreateContextDescUpscaleVersion apiVer{};
+            apiVer.header.type=FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+            apiVer.header.pNext=&backend.header;
+            apiVer.version=FFX_UPSCALER_VERSION;
+            ffxCreateContextDescUpscale settings{};
+            settings.header.type=FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+            settings.header.pNext=&apiVer.header;
+            settings.flags=FFX_UPSCALE_ENABLE_DEPTH_INVERTED|FFX_UPSCALE_ENABLE_AUTO_EXPOSURE|FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION|
+                (isLdrColor(color)?FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE:FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE);
+            settings.maxRenderSize={W,H};
+            settings.maxUpscaleSize={W,H};
+            ffxReturnCode_t rc=ffxCreate(&ffxCtx,&settings.header,nullptr);
+            if(rc==FFX_API_RETURN_PROVIDER_NO_SUPPORT_NEW_DESCTYPE||rc==FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE){
+                settings.header.pNext=&backend.header;
+                rc=ffxCreate(&ffxCtx,&settings.header,nullptr);
+            }
+            if(rc!=FFX_API_RETURN_OK||!ffxCtx)return rc==FFX_API_RETURN_NO_PROVIDER?-1002:-(1200+int(rc));
+            ffxQueryGetProviderVersion pv{};
+            pv.header.type=FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+            if(ffxQuery(&ffxCtx,&pv.header)==FFX_API_RETURN_OK&&pv.versionName){
+                size_t len=std::min(std::strlen(pv.versionName),sizeof(providerVersion)-1);
+                std::memcpy(providerVersion,pv.versionName,len);
+                providerVersion[len]='\0';
+            }
+            QueryPerformanceFrequency(&qpcFreq);
+#else
+            return -1002;
+#endif
+        }else{
+            XE(create(gpu.Get(),&model));
+            xess_d3d12_init_params_t settings{};
+            settings.outputResolution={W,H};
+            settings.qualitySetting=quality;
+            settings.initFlags=XESS_INIT_FLAG_INVERTED_DEPTH;
+            if(color==DXGI_FORMAT_R8G8B8A8_UNORM||color==DXGI_FORMAT_B8G8R8A8_UNORM||color==DXGI_FORMAT_B8G8R8X8_UNORM)
+                settings.initFlags|=XESS_INIT_FLAG_LDR_INPUT_COLOR;
+            XE(setup(model,&settings));
+        }
         DXGI_FORMAT formats[]={DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R16G16_FLOAT,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R16G16B16A16_FLOAT};
         D3D11_TEXTURE2D_DESC d{};d.Width=w;d.Height=h;d.ArraySize=d.MipLevels=d.SampleDesc.Count=1;
         d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
@@ -171,19 +276,54 @@ struct Xe{
             UINT w,UINT h,float jx,float jy,float mx,float my,bool reset,float strength){
         if(frame>=3&&timeline->GetCompletedValue()<(frame-2)*2){discontinuity=true;return 2;}
         auto& a=slot[frame%3];HR(a->Reset());HR(cmd->Reset(a.Get(),nullptr));
-        if(mx!=vx||my!=vy){XE(setScale(model,mx,my));vx=mx;vy=my;}
+        if(!size.fsr&&(mx!=vx||my!=vy)){XE(setScale(model,mx,my));vx=mx;vy=my;}
         D3D12_RESOURCE_BARRIER barriers[4]{};
         for(int i=0;i<4;i++){
             barriers[i].Transition={image[i].res.Get(),0,D3D12_RESOURCE_STATE_COMMON,
                 i==3?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
         }
         cmd->ResourceBarrier(4,barriers);
-        xess_d3d12_execute_params_t p{};
-        p.pColorTexture=image[0].res.Get();p.pVelocityTexture=image[1].res.Get();
-        p.pDepthTexture=image[2].res.Get();p.pOutputTexture=image[3].res.Get();
-        p.inputWidth=w;p.inputHeight=h;p.jitterOffsetX=jx;p.jitterOffsetY=jy;
-        p.exposureScale=1.f;p.resetHistory=reset||discontinuity||prevW!=w||prevH!=h;
-        XE(execute(model,cmd.Get(),&p));
+        const bool doReset=reset||discontinuity||prevW!=w||prevH!=h;
+        if(size.fsr){
+#if XE_FSR_UPSCALE
+            LARGE_INTEGER now{};QueryPerformanceCounter(&now);
+            float dt=16.67f;
+            if(lastQpc.QuadPart&&qpcFreq.QuadPart&&!doReset)
+                dt=std::clamp(float(double(now.QuadPart-lastQpc.QuadPart)*1000.0/double(qpcFreq.QuadPart)),1.f,100.f);
+            lastQpc=now;
+            ffxDispatchDescUpscale fd{};
+            fd.header.type=FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+            fd.commandList=cmd.Get();
+            fd.color=ffxApiGetResourceDX12(image[0].res.Get(),FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            fd.motionVectors=ffxApiGetResourceDX12(image[1].res.Get(),FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            fd.depth=ffxApiGetResourceDX12(image[2].res.Get(),FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            fd.output=ffxApiGetResourceDX12(image[3].res.Get(),FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+            fd.jitterOffset={jx,jy};
+            fd.motionVectorScale={mx,my};
+            fd.renderSize={w,h};
+            fd.upscaleSize={size.W,size.H};
+            fd.enableSharpening=strength>0.001f;
+            fd.sharpness=std::clamp(strength,0.f,1.f);
+            fd.frameTimeDelta=dt;
+            fd.preExposure=1.f;
+            fd.reset=doReset;
+            fd.cameraNear=frameCam.nearPlane;
+            fd.cameraFar=frameCam.farPlane;
+            fd.cameraFovAngleVertical=frameCam.fovY;
+            fd.viewSpaceToMetersFactor=1.f;
+            fd.flags=isLdrColor(size.color)?FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB:0u;
+            if(ffxReturnCode_t rc=ffxDispatch(&ffxCtx,&fd.header);rc!=FFX_API_RETURN_OK)return -(1400+int(rc));
+#else
+            return -1002;
+#endif
+        }else{
+            xess_d3d12_execute_params_t p{};
+            p.pColorTexture=image[0].res.Get();p.pVelocityTexture=image[1].res.Get();
+            p.pDepthTexture=image[2].res.Get();p.pOutputTexture=image[3].res.Get();
+            p.inputWidth=w;p.inputHeight=h;p.jitterOffsetX=jx;p.jitterOffsetY=jy;
+            p.exposureScale=1.f;p.resetHistory=doReset;
+            XE(execute(model,cmd.Get(),&p));
+        }
         for(auto& b:barriers)std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
         cmd->ResourceBarrier(4,barriers);HR(cmd->Close());
         D3D11_BOX box{0,0,0,w,h,1};
@@ -199,12 +339,13 @@ struct Xe{
         ID3D12CommandList* list[]={cmd.Get()};queue->ExecuteCommandLists(1,list);
         HR(queue->Signal(timeline.Get(),value));++frame;
         HR(ctx->Wait(sync.Get(),value));
-        if(strength>0&&strength!=uploaded){
+        const bool useCas=!size.fsr&&strength>0;
+        if(useCas&&strength!=uploaded){
             struct Params{float strength,pad;UINT w,h;} params{strength,0,size.W,size.H};
             ctx->UpdateSubresource(casParams.Get(),0,nullptr,&params,0,0);
             uploaded=strength;
         }
-        ctx->ExecuteCommandList(strength>0?sharpen.Get():finish.Get(),TRUE);
+        ctx->ExecuteCommandList(useCas?sharpen.Get():finish.Get(),TRUE);
         ctx->CopyResource(target,dest.Get());
         prevW=w;prevH=h;discontinuity=false;
         return 0;
@@ -226,6 +367,24 @@ struct Session:Xe{
     }
 };
 API void closeXe(Session* s){if(s)SetEvent(s->stop);}
+API int xeProviderVersionV1(Session* s,char* buf,int cap){
+    if(!s||!buf||cap<=0||s->status.load()!=0)return 0;
+    int n=int(std::strlen(s->providerVersion));
+    if(n>=cap)n=cap-1;
+    if(n>0)std::memcpy(buf,s->providerVersion,n);
+    buf[n]='\0';
+    return n;
+}
+static DXGI_FORMAT typedFormat(DXGI_FORMAT f){
+    switch(f){
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:return DXGI_FORMAT_B8G8R8X8_UNORM;
+        default:return f;
+    }
+}
 static bool allowed(DXGI_FORMAT f){
     return f==DXGI_FORMAT_R16G16B16A16_FLOAT||f==DXGI_FORMAT_R11G11B10_FLOAT||f==DXGI_FORMAT_R8G8B8A8_UNORM||f==DXGI_FORMAT_R10G10B10A2_UNORM||
         f==DXGI_FORMAT_B8G8R8A8_UNORM||f==DXGI_FORMAT_B8G8R8X8_UNORM;
@@ -241,21 +400,25 @@ static int dispatchXe(Session** ref,const wchar_t* path,ID3D11Texture2D* color,I
         // typed format.
         if(viewFormat!=DXGI_FORMAT_UNKNOWN)c.Format=viewFormat;
         if(outputView!=DXGI_FORMAT_UNKNOWN)o.Format=outputView;
+        c.Format=typedFormat(c.Format);
+        o.Format=typedFormat(o.Format);
         if(!allowed(c.Format)||!allowed(o.Format)||o.MipLevels!=1||v.Format!=DXGI_FORMAT_R16G16_FLOAT||
            (d.Format!=DXGI_FORMAT_R24G8_TYPELESS&&d.Format!=DXGI_FORMAT_D24_UNORM_S8_UINT))return -3;
         if(w<128||h<72||o.Width>7680||o.Height>4320||std::abs(jx)>.501f||std::abs(jy)>.501f)return -4;
         for(auto& desc:{c,d,v,o})if(desc.SampleDesc.Count!=1||desc.ArraySize!=1||desc.Width<w||desc.Height<h)return -5;
         ComPtr<ID3D11Device> dev;dst->GetDevice(&dev);
         for(auto* t:{color,z,motion}){ComPtr<ID3D11Device> a;t->GetDevice(&a);if(a.Get()!=dev.Get())return -6;}
+        const bool fsr=isFsrLoaderPath(path);
         // Dynamic subrect changes must not recreate the temporal history every frame.
-        auto quality=(*ref)?(*ref)->size.quality:
+        auto quality=fsr?XESS_QUALITY_SETTING_AA:
+            (*ref)?(*ref)->size.quality:
             (w==o.Width&&h==o.Height?XESS_QUALITY_SETTING_AA:
              w*100>=o.Width*63?XESS_QUALITY_SETTING_ULTRA_QUALITY:
              w*100>=o.Width*55?XESS_QUALITY_SETTING_QUALITY:
              w*100>=o.Width*43?XESS_QUALITY_SETTING_PERFORMANCE:XESS_QUALITY_SETTING_ULTRA_PERFORMANCE);
-        if(preset>=XESS_QUALITY_SETTING_ULTRA_PERFORMANCE&&preset<=XESS_QUALITY_SETTING_AA)
+        if(!fsr&&preset>=XESS_QUALITY_SETTING_ULTRA_PERFORMANCE&&preset<=XESS_QUALITY_SETTING_AA)
             quality=static_cast<xess_quality_settings_t>(preset);
-        Layout layout{o.Width,o.Height,o.Width,o.Height,c.Format,o.Format,quality};
+        Layout layout{o.Width,o.Height,o.Width,o.Height,c.Format,o.Format,quality,fsr};
         ComPtr<ID3D11Device5> current;HR(dev.As(&current));
         if(*ref&&((*ref)->size!=layout||(*ref)->dev.Get()!=current.Get())){closeXe(*ref);*ref=nullptr;}
         if(!*ref){

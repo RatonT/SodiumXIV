@@ -62,6 +62,7 @@ public sealed class Configuration : IPluginConfiguration
 
     public bool Enabled { get; set; } = true;
     public bool ForceXeSS { get; set; }
+    public bool UseFsr4 { get; set; }
     public int XeSpatialMode { get; set; }
     public float XeSpatialPercent { get; set; } = 66.7f;
     public bool XeSpatialLock { get; set; } = true;
