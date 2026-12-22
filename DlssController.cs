@@ -5,7 +5,6 @@ using System.Threading;
 using Dalamud.Hooking;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using GraphicsConfig = FFXIVClientStructs.FFXIV.Client.Graphics.Render.GraphicsConfig;
-using RenderManager = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Manager;
 using RenderTargetManager = FFXIVClientStructs.FFXIV.Client.Graphics.Render.RenderTargetManager;
 
 namespace FramePerfect;
@@ -47,6 +46,12 @@ internal sealed unsafe class DlssController : IDisposable
 
     // RVA 0x375640  bool DlssEvaluate(DlssEvalArgs*) - runs on the render thread every frame DLSS is used
     private const string SigEvaluate = "40 55 53 48 8D AC 24 58 FF FF FF 48 81 EC A8 01 00 00 48 8B 05 ?? ?? ?? ?? 48 8B D9";
+
+    // RenderManager::Init DLSS allocation block (resolves GameAlloc & DlssManager::ctor)
+    private const string SigDlssAllocSite = "48 8B 05 ?? ?? ?? ?? 8B 90 84 00 00 00 C1 EA 0C F6 C2 01 74 3D 45 33 C0 33 D2 B9 88 01 00 00 E8 ?? ?? ?? ?? 48 85 C0 74 0A 48 8B C8 E8 ?? ?? ?? ?? EB 03 49 8B C7 48 89 87 20 42 00 00";
+
+    // DlssManager::Cleanup(DlssManager*) - must skip NGX shutdown when using virtual Radeon DLSS
+    private const string SigCleanup = "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 20 0F B6 81 81 01 00 00 33 ED 48 8B D9 A8 01 74 7C";
 
     // GraphicsConfig
     private const int CfgDepthOfField = 0x26;
@@ -101,6 +106,7 @@ internal sealed unsafe class DlssController : IDisposable
     private delegate byte RangeCallbackDelegate(uint* displaySize, uint* optimal, uint* min, uint* max);
     private delegate byte CreateFeatureDelegate(nint dlss);
     private delegate byte EvaluateDelegate(nint args);
+    private delegate void CleanupDelegate(nint dlss);
 
     private readonly Configuration config;
     private readonly FileLog log;
@@ -109,6 +115,20 @@ internal sealed unsafe class DlssController : IDisposable
     private readonly Hook<RangeCallbackDelegate>? rangeHook;
     private readonly Hook<CreateFeatureDelegate>? createHook;
     private readonly Hook<EvaluateDelegate>? evalHook;
+    private readonly Hook<CleanupDelegate>? cleanupHook;
+
+    private delegate* unmanaged[Cdecl]<nuint, nuint, uint, nint> gameAlloc;
+    private delegate* unmanaged[Cdecl]<nint, nint> dlssCtor;
+    private nint rangeCallbackAddress;
+    private nint* dlssOwnerGlobal;
+    private int dlssManagerOffset;
+    private bool spoofedCapability;
+    private volatile bool virtualDlssActive;
+    private nint virtualDlssPtr;
+
+    internal bool VirtualDlssSupported => HooksOk && cleanupHook != null && gameAlloc != null && dlssCtor != null && rangeCallbackAddress != 0 && dlssOwnerGlobal != null && dlssManagerOffset != 0;
+    internal bool VirtualDlssActive => virtualDlssActive;
+    private byte* DlssOwner() => dlssOwnerGlobal != null ? (byte*)(*dlssOwnerGlobal) : null;
 
     private nint dlssManager;
     private byte? originalModeByte;
@@ -186,6 +206,33 @@ internal sealed unsafe class DlssController : IDisposable
             log.Warn("DLSS 兼容性检查失败，未启用任何 DLSS Hook");
             return;
         }
+        try{
+            if (Plugin.SigScanner.TryScanText(SigRangeCallback, out var rangeAddr))
+            {
+                rangeCallbackAddress = rangeAddr;
+                if (*(byte*)(rangeAddr + 0x15) == 0x48 && *(byte*)(rangeAddr + 0x16) == 0x8B && *(byte*)(rangeAddr + 0x17) == 0x05 &&
+                    *(byte*)(rangeAddr + 0x25) == 0x48 && *(byte*)(rangeAddr + 0x26) == 0x8B && *(byte*)(rangeAddr + 0x27) == 0x98)
+                {
+                    int off = *(int*)(rangeAddr + 0x28);
+                    if (off is >= 0x100 and <= 0x20000)
+                    {
+                        dlssOwnerGlobal = (nint*)(rangeAddr + 0x1C + *(int*)(rangeAddr + 0x18));
+                        dlssManagerOffset = off;
+                    }
+                }
+            }
+            if (dlssOwnerGlobal != null && Plugin.SigScanner.TryScanText(SigDlssAllocSite, out var allocSite) &&
+                *(byte*)(allocSite + 0x1F) == 0xE8 && *(byte*)(allocSite + 0x2C) == 0xE8)
+            {
+                nint allocFn = allocSite + 0x24 + *(int*)(allocSite + 0x20);
+                nint ctorFn = allocSite + 0x31 + *(int*)(allocSite + 0x2D);
+                gameAlloc = (delegate* unmanaged[Cdecl]<nuint, nuint, uint, nint>)allocFn;
+                dlssCtor = (delegate* unmanaged[Cdecl]<nint, nint>)ctorFn;
+                cleanupHook = TryHook<CleanupDelegate>("DlssManager::Cleanup", SigCleanup, this.CleanupDetour, module.BaseAddress);
+                if (cleanupHook != null)
+                    log.Info($"FSR 4 虚拟 DLSS 通道就绪 · owner=+0x{(nint)dlssOwnerGlobal - module.BaseAddress:X}+0x{dlssManagerOffset:X} alloc=+0x{allocFn - module.BaseAddress:X} ctor=+0x{ctorFn - module.BaseAddress:X}");
+            }
+        }catch(Exception e){log.Warn("FSR 4 虚拟 DLSS 扫描跳过 · "+e.Message);}
         pendingApply=forceRecreate=config.Enabled;
         try{
             targetRefreshVerified=Plugin.SigScanner.TryScanText(SigRtmRefresh,out _) &&
@@ -199,6 +246,7 @@ internal sealed unsafe class DlssController : IDisposable
             rangeHook!.Enable();
             createHook!.Enable();
             evalHook!.Enable();
+            cleanupHook?.Enable();
         }catch(Exception e){
             HooksOk=false;
             pendingApply=false;
@@ -214,13 +262,92 @@ internal sealed unsafe class DlssController : IDisposable
         if(createHook!=null)cleanup.Run(createHook.Disable);
         if(rangeHook!=null)cleanup.Run(rangeHook.Disable);
         if(selectHook!=null)cleanup.Run(selectHook.Disable);
+        if(cleanupHook!=null)cleanup.Run(cleanupHook.Disable);
         callbacks.Close(()=>{
             cleanup.Release(evalHook);
             cleanup.Release(createHook);
             cleanup.Release(rangeHook);
             cleanup.Release(selectHook);
+            cleanup.Release(cleanupHook);
             cleanup.Release(sharpener);
         });
+    }
+
+    internal bool EnsureVirtualDlss()
+    {
+        if (!VirtualDlssSupported) return false;
+        var dev = Device.Instance();
+        var owner = DlssOwner();
+        var rtm = (byte*)RenderTargetManager.Instance();
+        if (dev == null || owner == null || rtm == null) return false;
+
+        if (!dev->IsDlssSupported)
+        {
+            dev->CapabilityFlags |= 0x1000u;
+            spoofedCapability = true;
+        }
+        nint existing = *(nint*)(owner + dlssManagerOffset);
+        if (existing == 0)
+        {
+            nint mem = gameAlloc(0x188, 0, 0);
+            if (mem == 0) return false;
+            dlssCtor(mem);
+            *(nint*)(owner + dlssManagerOffset) = mem;
+            existing = mem;
+            log.Info($"FSR 4 · 已初始化虚拟 DlssManager (owner=0x{(nint)owner:X}, dlss=0x{mem:X})");
+        }
+        else if (virtualDlssPtr != existing)
+        {
+            log.Info($"FSR 4 · 复用 DlssManager (owner=0x{(nint)owner:X}, dlss=0x{existing:X})");
+        }
+        virtualDlssPtr = existing;
+        dlssManager = existing;
+        if (*(nint*)(rtm + 0x730) == 0)
+        {
+            *(nint*)(rtm + 0x730) = rangeCallbackAddress;
+            log.Info("FSR 4 · 已挂接 RTM DLSS 范围回调");
+        }
+        if (!virtualDlssActive)
+        {
+            virtualDlssActive = true;
+            log.Info("FSR 4 · 已激活虚拟 DLSS 通道（原生 Halton Jitter + HDR 输入）");
+        }
+        return true;
+    }
+
+    internal void DisableVirtualDlss()
+    {
+        if (!virtualDlssActive && !spoofedCapability) return;
+        virtualDlssActive = false;
+        try
+        {
+            var dev = Device.Instance();
+            if (spoofedCapability && dev != null)
+            {
+                dev->CapabilityFlags &= ~0x1000u;
+                spoofedCapability = false;
+            }
+            var owner = DlssOwner();
+            if (owner != null && virtualDlssPtr != 0 && *(nint*)(owner + dlssManagerOffset) == virtualDlssPtr)
+            {
+                *(byte*)(virtualDlssPtr + DlssFlags) &= 0xFC;
+                *(ulong*)(virtualDlssPtr + 0x98) = 0;
+            }
+        }
+        catch (Exception e) { log.Warn("FSR 4 · 停用虚拟 DLSS 通道异常 · " + e.Message); }
+    }
+
+    private void CleanupDetour(nint dlss)
+    {
+        using var lease = callbacks.Enter();
+        if (!lease.Entered) { cleanupHook!.OriginalDisposeSafe(dlss); return; }
+        // Never let Cleanup call into NVIDIA NGX when our virtual Radeon DlssManager has no NGX handles.
+        if (dlss != 0 && (dlss == virtualDlssPtr || (*(nint*)(dlss + 0x158) == 0 && *(nint*)(dlss + 0x160) == 0)))
+        {
+            *(byte*)(dlss + DlssFlags) &= 0xFC;
+            *(ulong*)(dlss + 0x98) = 0;
+        }
+        cleanupHook!.Original(dlss);
     }
 
     private Hook<T>? TryHook<T>(string name, string sig, T detour, nint moduleBase) where T : Delegate
@@ -251,6 +378,53 @@ internal sealed unsafe class DlssController : IDisposable
         using var lease=callbacks.Enter();
         if(!lease.Entered)return selectHook!.OriginalDisposeSafe(dlss,displaySize,flag);
         this.dlssManager = dlss;
+        if (virtualDlssActive && dlss != 0 && displaySize != null && displaySize[0] >= 128 && displaySize[1] >= 72)
+        {
+            uint dw = displaySize[0], dh = displaySize[1];
+            var xe = XeScale.From(config.XeSpatialMode, config.XeSpatialPercent, config.XeSpatialLock, config.XeSpatialSharpness);
+            float ratio = xe.Mode == 0 ? 1.0f : Math.Clamp(xe.Ratio, 1f / 3f, 1f);
+            uint optW = Math.Clamp((uint)MathF.Round(dw * ratio), 128u, dw);
+            uint optH = Math.Clamp((uint)MathF.Round(dh * ratio), 72u, dh);
+            if (optW < dw && (optW & 1) != 0) optW--;
+            if (optH < dh && (optH & 1) != 0) optH--;
+            uint minW = xe.Locked ? optW : Math.Max(128u, (optW * 2 / 3) & ~1u);
+            uint minH = xe.Locked ? optH : Math.Max(72u, (optH * 2 / 3) & ~1u);
+            uint maxW = optW, maxH = optH;
+            int perfQ = ratio >= 0.99f ? 5 : ratio >= 0.63f ? 2 : ratio >= 0.55f ? 1 : ratio >= 0.43f ? 0 : 3;
+
+            bool changed = *(uint*)(dlss + DlssCommittedDisplay) != dw || *(uint*)(dlss + DlssCommittedDisplay + 4) != dh ||
+                           *(uint*)(dlss + DlssCommittedDisplay + 8) != optW || *(uint*)(dlss + DlssCommittedDisplay + 12) != optH;
+
+            *(uint*)(dlss + DlssDisplay) = dw; *(uint*)(dlss + DlssDisplay + 4) = dh;
+            *(uint*)(dlss + DlssOptimal) = optW; *(uint*)(dlss + DlssOptimal + 4) = optH;
+            *(uint*)(dlss + DlssMin) = minW; *(uint*)(dlss + DlssMin + 4) = minH;
+            *(uint*)(dlss + DlssMax) = maxW; *(uint*)(dlss + DlssMax + 4) = maxH;
+            *(int*)(dlss + DlssPerfQuality) = perfQ;
+            *(ulong*)(dlss + DlssPreset) = 3;
+
+            // Mirror the 0x2C-byte committed block at +0xCC so RtmDlssRange reads +0xD4/+0xDC/+0xE4 directly.
+            Buffer.MemoryCopy((void*)(dlss + DlssDisplay), (void*)(dlss + DlssCommittedDisplay), 0x2C, 0x2C);
+            // BuildEvalArgs (0x373D60) dereferences [dlss+0x168/0x170/0x178]; never arm featureReady until the
+            // target-rebuild pass (0x35DC2C) has bound all three textures to our virtual DlssManager.
+            bool texturesReady = *(nint*)(dlss + 0x168) != 0 && *(nint*)(dlss + 0x170) != 0 && *(nint*)(dlss + 0x178) != 0;
+            byte flags = *(byte*)(dlss + DlssFlags);
+            if (texturesReady)
+            {
+                *(ulong*)(dlss + 0x98) = 1; // non-zero mode count required by BuildEvalArgs (0x373D82)
+                flags = (byte)((flags & ~0x30) | 0x03 | (changed ? 0x08 : 0)); // initialized+featureReady, reset on size change
+            }
+            else
+            {
+                *(ulong*)(dlss + 0x98) = 0;
+                flags = (byte)((flags & ~0x22) | 0x11); // initialized+needsCreate; wait for 0x35DC2C target bind
+            }
+            *(byte*)(dlss + DlssFlags) = flags;
+
+            Pacing?.Generation?.Rebuild?.Selected(true, dlss, optW, optH, dw, dh, perfQ);
+            var line = $"VirtualDLSS SelectMode -> ok | display={dw}x{dh} render={optW}x{optH} ({ratio:P1}, lock={xe.Locked}, tex={texturesReady}, f={flag}) mode={PerfQualityName(perfQ)}";
+            if (line != this.lastSelectLine) { this.lastSelectLine = line; this.log.Enqueue(line); }
+            return 1;
+        }
         var rebuild=Pacing?.Generation?.Rebuild;
         var cfg = (byte*)GraphicsConfig.Instance();
         var active = this.config.Enabled && this.config.Mode != DlssMode.GameDefault && cfg != null && cfg[CfgUpscaleType] == 2;
@@ -361,8 +535,10 @@ internal sealed unsafe class DlssController : IDisposable
             var origMax = Dim(max);
             var locked = false;
 
-            if (result != 0 && this.config.Enabled && this.config.Mode != DlssMode.GameDefault && this.config.LockResolution &&
-                optimal[0] != 0 && optimal[1] != 0)
+            bool lockRes = virtualDlssActive
+                ? config.XeSpatialLock
+                : (this.config.Enabled && this.config.Mode != DlssMode.GameDefault && this.config.LockResolution);
+            if (result != 0 && lockRes && optimal[0] != 0 && optimal[1] != 0)
             {
                 // The RTM derives width = display.W * height / display.H. Make sure that never exceeds the width
                 // the DLSS feature was created with.
@@ -380,6 +556,16 @@ internal sealed unsafe class DlssController : IDisposable
 
             if(result!=0&&request is { AwaitingRange:true }&&displaySize!=null&&optimal!=null)
                 request.RangeResolved(displaySize[0],displaySize[1],optimal[0],optimal[1]);
+
+            // On first switch from FSR -> virtual DLSS at the same height, RTM may skip target rebuild;
+            // request a target-only refresh (+0x7B) so 0x35DC2C binds [dlss+0x168/0x170/0x178] and 0x35E148 arms DLSS.
+            if (result != 0 && virtualDlssActive && virtualDlssPtr != 0 && targetRefreshVerified &&
+                (*(nint*)(virtualDlssPtr + 0x168) == 0 || *(nint*)(virtualDlssPtr + 0x170) == 0 || *(nint*)(virtualDlssPtr + 0x178) == 0))
+            {
+                var dev = (byte*)Device.Instance();
+                if (dev != null && dev[DevRequestResolutionChange] == 0 && dev[0x7B] == 0)
+                    dev[0x7B] = 1;
+            }
 
             // outputs are uninitialised stack memory when the callback fails (FSR), so don't print them then
             var line = result == 0
@@ -404,6 +590,21 @@ internal sealed unsafe class DlssController : IDisposable
     {
         using var lease=callbacks.Enter();
         if(!lease.Entered)return createHook!.OriginalDisposeSafe(dlss);
+        if (virtualDlssActive && dlss != 0)
+        {
+            bool texturesReady = *(nint*)(dlss + 0x168) != 0 && *(nint*)(dlss + 0x170) != 0 && *(nint*)(dlss + 0x178) != 0;
+            if (texturesReady)
+            {
+                *(byte*)(dlss + DlssFlags) = (byte)((*(byte*)(dlss + DlssFlags) & ~0x30) | 0x03);
+                *(ulong*)(dlss + 0x98) = 1;
+            }
+            else
+            {
+                *(byte*)(dlss + DlssFlags) = (byte)((*(byte*)(dlss + DlssFlags) & ~0x32) | 0x01);
+                *(ulong*)(dlss + 0x98) = 0;
+            }
+            return 1;
+        }
         var originalPreset = *(int*)(dlss + DlssPreset);
         var swapped = false;
         if (this.config.Enabled && this.config.Preset != PresetOverride.Game)
@@ -480,13 +681,46 @@ internal sealed unsafe class DlssController : IDisposable
         byte result = 1;
         if (!replaced)
         {
-            var previous = InGameDlss;
-            InGameDlss = true;
-            try { result = this.evalHook!.Original(args); }
-            finally { InGameDlss = previous; }
+            if (virtualDlssActive)
+            {
+                // Never fall through to NVIDIA NGX on Radeon! During the ~130ms async FSR 4 init,
+                // keep the output valid without touching NGX.
+                try
+                {
+                    var srcTex = *(Texture**)args;
+                    var dstTex = *(Texture**)(args + EvalOutputTexture);
+                    if (srcTex != null && dstTex != null && srcTex->D3D11Texture2D != null && dstTex->D3D11Texture2D != null)
+                    {
+                        var s = (TerraFX.Interop.DirectX.ID3D11Texture2D*)srcTex->D3D11Texture2D;
+                        var d = (TerraFX.Interop.DirectX.ID3D11Texture2D*)dstTex->D3D11Texture2D;
+                        TerraFX.Interop.DirectX.D3D11_TEXTURE2D_DESC sd = default, dd = default;
+                        s->GetDesc(&sd); d->GetDesc(&dd);
+                        if (sd.Format == dd.Format && sd.Width == dd.Width && sd.Height == dd.Height)
+                        {
+                            TerraFX.Interop.DirectX.ID3D11Device* d11 = null;
+                            TerraFX.Interop.DirectX.ID3D11DeviceContext* c11 = null;
+                            d->GetDevice(&d11);
+                            if (d11 != null)
+                            {
+                                d11->GetImmediateContext(&c11);
+                                if (c11 != null) { c11->CopyResource((TerraFX.Interop.DirectX.ID3D11Resource*)d, (TerraFX.Interop.DirectX.ID3D11Resource*)s); c11->Release(); }
+                                d11->Release();
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            else
+            {
+                var previous = InGameDlss;
+                InGameDlss = true;
+                try { result = this.evalHook!.Original(args); }
+                finally { InGameDlss = previous; }
+            }
         }
 
-        if (result != 0)
+        if (result != 0 && this.Pacing?.Generation?.UseFsr4 != true)
         {
             var output = *(nint*)(args + EvalOutputTexture);
             try
@@ -756,6 +990,13 @@ internal sealed unsafe class DlssController : IDisposable
     public void Dispose()
     {
         if(!HooksOk)return; // Already rolled back in the constructor.
+        if (virtualDlssActive || spoofedCapability)
+        {
+            var cfgRestore = (byte*)GraphicsConfig.Instance();
+            if (cfgRestore != null && cfgRestore[CfgUpscaleType] == 2)
+                cfgRestore[CfgUpscaleType] = 1;
+            DisableVirtualDlss();
+        }
         CloseHooks();
         if (KeepOnReload || (!this.config.Enabled && !this.originalModeByte.HasValue)) return;
         try
@@ -763,8 +1004,8 @@ internal sealed unsafe class DlssController : IDisposable
             var cfg = (byte*)GraphicsConfig.Instance();
             if (cfg != null && this.originalModeByte.HasValue)
                 cfg[CfgDlssMode] = this.originalModeByte.Value;
-            var manager=(byte*)RenderManager.Instance();
-            if (manager!=null && dlssManager!=0 && *(nint*)(manager+0x4220)==dlssManager)
+            var manager = DlssOwner();
+            if (manager != null && dlssManager != 0 && dlssManagerOffset != 0 && *(nint*)(manager + dlssManagerOffset) == dlssManager)
                 *(byte*)(this.dlssManager + DlssUseRezoScale) = 0;
             if(Pacing?.Generation?.OutputStillOwned==true)
                 log.Info("DLSS unload: output still active, leave the rebuild to the game");

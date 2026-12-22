@@ -105,7 +105,7 @@ public sealed partial class Plugin
             ? $"DLSS  {s.RenderW}×{s.RenderH}  {100.0*s.RenderH/s.OutputH:F0}%"
             : "DLSS  --";
         if(fg is {DlssPending:true}&&(nrRouted||!quality.ForceXeSS))hudScale="DLSS 等待输入";
-        else if(fg is {UseXe:true} or {NeedsXeAttention:true})hudScale=fg.XeActive?"XeSS":fg.SpatialGameInput?"游戏 FSR":"XeSS 未接管";
+        else if(fg is {UseXe:true} or {NeedsXeAttention:true})hudScale=fg.XeActive?(fg.Fsr4DlssActive?$"{fg.ActiveUpscalerName} · Jitter":fg.ActiveUpscalerName):fg.SpatialGameInput?"游戏 FSR":$"{fg.ActiveUpscalerName} 未接管";
         hudReflex=fg!=null&&(fg.WantsXeLL||fg.WantsStreamline||fg.Radeon&&quality.AntiLag2)?fg.LatencyLabel:
             fg?.Rtx!=true?"插件低延迟关":quality.Reflex==ReflexMode.Off?"Reflex 关":
             pacing?.LastSleepStatus is {Result:0,LowLatency:true}

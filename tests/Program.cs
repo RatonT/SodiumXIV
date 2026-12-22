@@ -660,6 +660,7 @@ try{
     Console.WriteLine("PASS host logs, split windows, redacted add-on keys, missing and locked files");
     Console.WriteLine("PASS ZIP contents, locked log tail, host filtering, redaction and cancellation");
 }finally{directory.Delete(true);}
+await Fsr4Tests.Run();
 
 namespace FramePerfect
 {

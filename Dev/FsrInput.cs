@@ -171,6 +171,9 @@ internal sealed unsafe partial class FrameGeneration
             rc=captureFsr(frame,context,&route,sc->BackBuffer->D3D11Texture2D,
                 rt->DepthStencil->D3D11Texture2D,rt->Velocity->D3D11Texture2D,w,h);
         if(rc==1){
+            if(UseFsr4)Fsr4.CaptureSnapshot(context,(TerraFX.Interop.DirectX.ID3D11Texture2D*)sc->BackBuffer->D3D11Texture2D,
+                (TerraFX.Interop.DirectX.ID3D11Texture2D*)rt->DepthStencil->D3D11Texture2D,
+                (TerraFX.Interop.DirectX.ID3D11Texture2D*)rt->Velocity->D3D11Texture2D,w,h);
             chainStep=ChainStep.Idle;chainTarget=0;
             fsrPending=fsrObserved=route;return true;
         }

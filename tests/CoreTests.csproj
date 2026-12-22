@@ -12,6 +12,7 @@
     <Compile Include="../Dev/NrIdleRelease.cs" />
     <Compile Include="../Dev/PoseDlss.cs" />
     <Compile Include="../Dev/XeScale.cs" />
+    <Compile Include="../Dev/Fsr4Route.cs" />
     <Compile Remove="CleanWindow/**/*.cs;ImGui/**/*.cs;Lifecycle/**/*.cs;LightPanel/**/*.cs" />
     <Compile Include="../tools/LightwardenSetup/LightInventory.cs;../tools/LightwardenSetup/ReShadeSettings.cs;../Dev/LightLink.cs;../Dev/LightLook.cs;../Dev/LightwardenHost.cs;../Dev/LightwardenSetup.cs;../Dev/LightManagement.cs;../Dev/LightwardenConfig.cs;../Dev/NrResolution.cs;../Dev/NrPreset.cs;../Dev/NrIdentity.cs;../Dev/NrCreateRecovery.cs;../Dev/OutputPacing.cs;../Dev/HudProbe.cs;../Dev/FrameBoundary.cs;../Dev/PresentHistory.cs;../Dev/CallbackLifetime.cs;../Dev/Teardown.cs;../Dev/DiagnosticArchive.cs;../Dev/ModuleInventory.cs;../FileLog.cs" />
   </ItemGroup>

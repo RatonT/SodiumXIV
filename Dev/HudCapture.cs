@@ -29,7 +29,7 @@ internal sealed unsafe partial class FrameGeneration
         string summary=hudWindow.Finish();
         if(summary.Length>0&&hudRouter.Locked!=HudRoute.None)summary+=$" · 已锁定 {hudRouter.Locked}";
         HudReport=SeparateHud&&summary.Length>0
-            ? $"{summary} · {(UseXe&&!SpatialGameInput?"XeSS":"游戏")}（{(currentChannel==2?"DLSS":currentChannel==1?"FSR":"未知")} 通道） · {(DlssActive?NvLabel:intel?"XeFG":"FSR FG")}"
+            ? $"{summary} · {(UseXe&&!SpatialGameInput?ActiveUpscalerName:"游戏")}（{(currentChannel==2?"DLSS":currentChannel==1?"FSR":"未知")} 通道） · {(DlssActive?NvLabel:intel?"XeFG":"FSR FG")}"
             : "";
         if(HudReport.Length>0&&now>=nextHudLog){
             nextHudLog=now+30000;

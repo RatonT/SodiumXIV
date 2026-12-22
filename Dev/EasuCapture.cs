@@ -54,6 +54,7 @@ internal sealed unsafe partial class FrameGeneration
         lock(easuGate){
             if(easuFrame!=0)
                 fixed(nint* frame=&easuFrame)resetEasu(frame,release?1:0);
+            fsr4?.ResetSnapshot(release);
             ResetFsrInput(release);
             chainStep=ChainStep.Idle;chainTarget=0;
             easuResult=easuDispatches=easuGrids=0;
@@ -258,6 +259,7 @@ internal sealed unsafe partial class FrameGeneration
             var depth=rt->DepthStencil->D3D11Texture2D;
             var motion=rt->Velocity->D3D11Texture2D;
             int rc=grid&&easuShader!=0?captureEasu(frame,context,easuShader,x,y,z,back,depth,motion,w,h):0;
+            if(rc==1&&UseFsr4)Fsr4.CaptureSnapshot(context,(ID3D11Texture2D*)back,(ID3D11Texture2D*)depth,(ID3D11Texture2D*)motion,w,h);
             if(rc==0&&chain&&easuResult!=1&&w==chainWidth&&h==chainHeight){
                 nint reason=0;
                 rc=fsrTrace&&traceChain!=null
@@ -267,6 +269,8 @@ internal sealed unsafe partial class FrameGeneration
                     if(chainStep==ChainStep.Idle)legacyCandidate??=$"候选 #{fsrEventCount} {Marshal.PtrToStringAnsi(reason)}";
                     else legacyReject??=$"#{fsrEventCount} {chainStep} {Marshal.PtrToStringAnsi(reason)}";
                 }
+                if(rc==1&&chainStep==ChainStep.Idle&&UseFsr4)
+                    Fsr4.CaptureSnapshot(context,(ID3D11Texture2D*)back,(ID3D11Texture2D*)depth,(ID3D11Texture2D*)motion,w,h);
                 if(rc is >=1 and <=3){
                     chainStep=(ChainStep)rc;
                     return true;

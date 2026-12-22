@@ -429,7 +429,7 @@ public sealed partial class Plugin : IDalamudPlugin
         Section("运行库");
         if(changed)ImGui.TextColored(Warn,"DLSS 已更换，需重启游戏");
         var manager=fg?.Runtimes;
-        if(!busy&&!cache.Busy&&catalogCheck==null&&manager?.Fsr.Busy!=true&&manager?.Intel.Busy!=true&&manager?.XeSr.Busy!=true){
+        if(!busy&&!cache.Busy&&catalogCheck==null&&manager?.Fsr.Busy!=true&&manager?.FsrSr.Busy!=true&&manager?.Intel.Busy!=true&&manager?.XeSr.Busy!=true){
             if(!checkedLibraries&&!offerRuntimes){checkedLibraries=true;CheckLibraries(false);}
             if(Primary("检查全部"))CheckLibraries();
         }else ImGui.TextColored(Subtle,"正在处理运行库…");
@@ -445,6 +445,7 @@ public sealed partial class Plugin : IDalamudPlugin
         }
         if(manager!=null){
             DrawBundle(manager.Fsr,["Flip / FSR FG"]);
+            if(fg is {AdapterReady:true,Radeon:true}||manager.FsrSr.Installed)DrawBundle(manager.FsrSr,["FSR 4 Loader","FSR 4 超分"]);
             DrawBundle(manager.XeSr,["XeSS"]);
             if(fg is {AdapterReady:true,Rtx:false})DrawBundle(manager.Intel,["XeFG","XeLL"]);
             if(fg is {AdapterReady:true,Rtx:true}){
@@ -481,6 +482,7 @@ public sealed partial class Plugin : IDalamudPlugin
         CheckCatalog();
         if(fg.Rtx)cache.Fetch();
         if(all||fg.Runtimes.Fsr.Installed)fg.Runtimes.Fsr.Check();
+        if(fg.Radeon&&(all||fg.Runtimes.FsrSr.Installed))fg.Runtimes.FsrSr.Check();
         if(all||fg.Runtimes.XeSr.Installed)fg.Runtimes.XeSr.Check();
         if(!fg.Rtx&&(all||fg.Runtimes.Intel.Installed))fg.Runtimes.Intel.Check();
         if(all){fg.CheckStreamline();refreshNr=true;lwSetup.ForgetHashes();scanRequested=true;}
@@ -504,7 +506,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 Row(labels[i]);
                 ImGui.TextUnformatted(bundle.Versions[i]);
                 ImGui.SameLine(Em*18);
-                ImGui.TextColored(bundle.Status=="最新"?Mint:Subtle,bundle.Pending!=""?"待重启":
+                ImGui.TextColored(bundle.Status is "最新" or "本地兼容版"?Mint:Subtle,bundle.Pending!=""?"待重启":
                     bundle.Status.StartsWith("失败")?"检查失败":bundle.Status);
             }
             if(bundle.Status.StartsWith("失败"))ImGui.TextWrapped(bundle.Status);

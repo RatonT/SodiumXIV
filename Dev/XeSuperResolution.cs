@@ -98,6 +98,16 @@ internal sealed unsafe partial class FrameGeneration
     private nint xeModule,xeSession,adapterSource;
     private string xePath="";
     private Task<string>? verifiedRuntime;
+    private Fsr4Upscaler? fsr4;
+    private Fsr4Upscaler Fsr4=>fsr4??=new(log);
+    internal volatile bool UseFsr4;
+    internal volatile bool Fsr4DlssActive;
+    private Fsr4Route.VirtualDlssWatchdog virtualDlssWatchdog;
+    private int fsr4DlssLogCount;
+    private string fsr4Dir="";
+    private Task<string>? verifiedFsr4;
+    internal string FsrProviderVersion=>fsr4?.ActiveVersion??"";
+    internal string ActiveUpscalerName=>UseFsr4?Fsr4Route.DisplayName(fsr4?.ActiveVersion):"XeSS";
     private bool routedDlss,rebuildPending;
     private long nextRoute;
     internal string RouteReason {get;private set;}="";
@@ -202,6 +212,8 @@ internal sealed unsafe partial class FrameGeneration
         offscreenReported=false;
         ReleaseEasu();
         if(xeSession!=0){closeXe(xeSession);xeSession=0;}
+        fsr4?.ReleaseSession();
+        fsr4DlssLogCount=0;
         xeCode=int.MinValue;lastXe=0;lastLoggedXe=0;seenSpatial=false;nextSpatialLog=0;
         Interlocked.Exchange(ref lastGameInput,0);
         ResetScene();
@@ -248,21 +260,29 @@ internal sealed unsafe partial class FrameGeneration
         RestoreSpatialScale();
         if(routedDlss)RestoreRoute();
         UseXe=false;
+        UseFsr4=false;
+        Fsr4DlssActive=false;
         ReleaseXe();
+        fsr4?.Dispose();fsr4=null;
         if(xeModule!=0){NativeLibrary.Free(xeModule);xeModule=0;}
     }
     private void XeError(string error){
         UseXe=false;xeUnavailable=true;
-        XeStatus="XeSS 未接管 · "+error;log(XeStatus);
+        XeStatus=$"{ActiveUpscalerName} 未接管 · "+error;log(XeStatus);
     }
-    internal void UpdateXe(bool manual,bool hooksOk,XeScale spatialSettings){
+    internal void UpdateXe(bool manual,bool hooksOk,XeScale spatialSettings)=>
+        UpdateUpscaler(manual,hooksOk,spatialSettings,false,false,null);
+    internal void UpdateUpscaler(bool manual,bool hooksOk,XeScale spatialSettings,bool preferFsr4,bool wantFsr4Dlss,DlssController? dlssCtrl){
         if(disposed)return;
         if(Interlocked.Exchange(ref retryPending,0)!=0){
             // A UI request must not clear the path underneath an in-flight render callback.
             xeUnavailable=easuDisabled=false;
+            virtualDlssWatchdog.Reset();
             nextAdapterProbe=0;nextRoute=0;
             hasAdapter=false;
             verifiedRuntime=null;
+            verifiedFsr4=null;
+            fsr4Dir="";
         }
         Device* easuDevice=null;
         try{
@@ -305,60 +325,114 @@ internal sealed unsafe partial class FrameGeneration
             if(graphicsOwner!=(nint)graphics){
                 graphicsOwner=(nint)graphics;routedDlss=rebuildPending=false;nextRoute=0;
             }
+            bool want=ChooseXe(manual,Rtx);
+            bool wantFsr4=Fsr4Route.WantFsr4(want,Rtx,Radeon,preferFsr4);
+            if(!wantFsr4||!wantFsr4Dlss)virtualDlssWatchdog.Reset();
+            bool allowRadeonDlss=Fsr4Route.AllowVirtualDlss(wantFsr4,wantFsr4Dlss,Runtimes.FsrSr.Installed,dlssCtrl?.VirtualDlssSupported==true,virtualDlssWatchdog.Tripped);
             // Preserve the user's on-disk setting. Never force NGX on unsupported hardware.
             var now=Environment.TickCount64;
-            if(CanRoute(Rtx,hooksOk,dev->IsDlssSupported,graphics->GraphicsRezoUpscaleType)){
-                routedDlss=rebuildPending=true;
-                graphics->GraphicsRezoUpscaleType=2;
+            if(allowRadeonDlss){
+                if(dlssCtrl!.EnsureVirtualDlss()){
+                    Fsr4DlssActive=true;
+                    if(graphics->GraphicsRezoUpscaleType==1){
+                        routedDlss=rebuildPending=true;
+                        graphics->GraphicsRezoUpscaleType=2;
+                    }
+                    if(rebuildPending&&graphics->GraphicsRezoUpscaleType==2&&RequestRebuild(now,nextRoute)){
+                        rebuildPending=false;
+                        nextRoute=now+3000;
+                        RequestRouteRebuild(ref dev->RequestResolutionChange);
+                        log("超分 · FSR 4 切换至游戏 DLSS 通道（原生 Jitter）");
+                    }
+                    if(virtualDlssWatchdog.Observe(true,InWorld,GameForeground(),now)){
+                        log("FSR 4 · 虚拟 DLSS 通道超时未收到游戏帧，已自动回退至游戏 FSR 通道");
+                        allowRadeonDlss=false;
+                    }
+                }else allowRadeonDlss=false;
             }
-            // A settings reload may write FSR repeatedly. Keep the override,
-            // and issue one deferred rebuild if the channel changed during cooldown.
-            if(rebuildPending&&Rtx&&hooksOk&&dev->IsDlssSupported&&
-               graphics->GraphicsRezoUpscaleType==2&&RequestRebuild(now,nextRoute)){
-                rebuildPending=false;
-                nextRoute=now+3000;
-                RequestRouteRebuild(ref dev->RequestResolutionChange);
-                log("超分 · 覆盖游戏 FSR 设置，使用 DLSS 输入通道");
+            if(!allowRadeonDlss&&Fsr4DlssActive){
+                Fsr4DlssActive=false;
+                if(routedDlss)RestoreRoute();
+                dlssCtrl?.DisableVirtualDlss();
             }
-            if(!Rtx&&routedDlss)RestoreRoute();
+            if(!allowRadeonDlss){
+                if(CanRoute(Rtx,hooksOk,dev->IsDlssSupported,graphics->GraphicsRezoUpscaleType)){
+                    routedDlss=rebuildPending=true;
+                    graphics->GraphicsRezoUpscaleType=2;
+                }
+                // A settings reload may write FSR repeatedly. Keep the override,
+                // and issue one deferred rebuild if the channel changed during cooldown.
+                if(rebuildPending&&Rtx&&hooksOk&&dev->IsDlssSupported&&
+                   graphics->GraphicsRezoUpscaleType==2&&RequestRebuild(now,nextRoute)){
+                    rebuildPending=false;
+                    nextRoute=now+3000;
+                    RequestRouteRebuild(ref dev->RequestResolutionChange);
+                    log("超分 · 覆盖游戏 FSR 设置，使用 DLSS 输入通道");
+                }
+                if(!Rtx&&routedDlss)RestoreRoute();
+            }
             currentChannel=graphics->GraphicsRezoUpscaleType;
-            string reason=manual?"已选择 XeSS":!Rtx?"非 RTX 渲染设备，使用 XeSS":
+            string reason=allowRadeonDlss?"Radeon FSR 4 · 游戏 DLSS 通道":manual?"已选择 XeSS":!Rtx?(wantFsr4?"Radeon FSR 4 · 游戏 FSR 通道":"非 RTX 渲染设备，使用 XeSS"):
                 currentChannel==2?"已选择 DLSS · 游戏 DLSS 通道":
                 !hooksOk?"DLSS 接入未就绪":!dev->IsDlssSupported?"游戏未报告 DLSS 支持":"等待游戏 DLSS 通道";
             if(reason!=RouteReason){
                 RouteReason=reason;
                 log($"超分路由 · {reason} · 通道 {currentChannel} · RTX={Rtx}");
             }
-            bool want=ChooseXe(manual,Rtx);
             bool spatialRoute=want&&!Rtx&&currentChannel==1;
             if(!spatialRoute)RestoreSpatialScale();
-            if(want&&!Runtimes.XeSr.Installed){
-                RestoreSpatialScale();
-                XeStatus="需要安装 XeSS 超分，请前往「运行库」";
-                return;
-            }
-            if(want&&xePath.Length==0){
-                if(verifiedRuntime==null){
-                    var file=Path.Combine(Runtimes.XeSr.Current,"libxess.dll");
-                    if(!File.Exists(file))throw new IOException("缺少 libxess.dll · 请在运行库页安装 Intel 组件");
-                    verifiedRuntime=Task.Run(()=>{VerifyXe(file,Runtimes.XeSr.Expected(file,IntelHash));return file;});
+            if(wantFsr4){
+                if(!Runtimes.FsrSr.Installed){
+                    RestoreSpatialScale();
+                    XeStatus="需要安装 FSR 4 超分，请前往「运行库」";
+                    return;
                 }
-                if(!verifiedRuntime.IsCompleted){XeStatus="正在校验 Intel XeSS";return;}
-                xePath=verifiedRuntime.GetAwaiter().GetResult();
+                if(fsr4Dir.Length==0){
+                    if(verifiedFsr4==null){
+                        var dir=Runtimes.FsrSr.Current;
+                        var loader=Path.Combine(dir,RuntimeManager.FsrLoaderDll);
+                        var upscaler=Path.Combine(dir,RuntimeManager.FsrUpscalerDll);
+                        if(!File.Exists(loader)||!File.Exists(upscaler))throw new IOException("缺少 FSR 4 运行库 · 请在运行库页安装");
+                        verifiedFsr4=Task.Run(()=>{
+                            VerifyXe(loader,Runtimes.FsrSr.Expected(loader,RuntimeManager.FsrLoaderHash));
+                            VerifyXe(upscaler,Runtimes.FsrSr.Expected(upscaler,RuntimeManager.FsrUpscalerHash));
+                            return dir;
+                        });
+                    }
+                    if(!verifiedFsr4.IsCompleted){XeStatus="正在校验 AMD FSR 4";return;}
+                    fsr4Dir=verifiedFsr4.GetAwaiter().GetResult();
+                }
+            }else{
+                if(want&&!Runtimes.XeSr.Installed){
+                    RestoreSpatialScale();
+                    XeStatus="需要安装 XeSS 超分，请前往「运行库」";
+                    return;
+                }
+                if(want&&xePath.Length==0){
+                    if(verifiedRuntime==null){
+                        var file=Path.Combine(Runtimes.XeSr.Current,"libxess.dll");
+                        if(!File.Exists(file))throw new IOException("缺少 libxess.dll · 请在运行库页安装 Intel 组件");
+                        verifiedRuntime=Task.Run(()=>{VerifyXe(file,Runtimes.XeSr.Expected(file,IntelHash));return file;});
+                    }
+                    if(!verifiedRuntime.IsCompleted){XeStatus="正在校验 Intel XeSS";return;}
+                    xePath=verifiedRuntime.GetAwaiter().GetResult();
+                }
             }
-            var next=spatialRoute?spatialSettings:XeScale.Default;
-            if(want!=UseXe||spatialOptions!=next){
+            var next=(spatialRoute||allowRadeonDlss)?spatialSettings:XeScale.Default;
+            if(want!=UseXe||wantFsr4!=UseFsr4||spatialOptions!=next){
+                bool sizeChanged=spatialOptions.Ratio!=next.Ratio||spatialOptions.Quality!=next.Quality||spatialOptions.Locked!=next.Locked;
                 lock(gate){
-                    if(want!=UseXe||spatialOptions.Ratio!=next.Ratio||spatialOptions.Quality!=next.Quality||
-                        spatialOptions.Locked!=next.Locked){
-                        ReleaseXe();
+                    if(want!=UseXe||wantFsr4!=UseFsr4||sizeChanged){
+                        if(!allowRadeonDlss||want!=UseXe||wantFsr4!=UseFsr4)ReleaseXe();
                         resetInput=true;
-                        XeStatus=want?"等待超分输入":"使用 DLSS";
+                        UseFsr4=wantFsr4;
+                        XeStatus=want?(wantFsr4?"等待 FSR 4 超分输入":"等待超分输入"):"使用 DLSS";
                         log("超分 · "+XeStatus);
                     }
                     spatialOptions=next;
                     UseXe=want;
                 }
+                if(allowRadeonDlss&&sizeChanged&&currentChannel==2)dlssCtrl?.OnSettingsChanged(true);
             }
             if(spatialRoute)ApplySpatialScale(graphics,dev,next,now);
             if(UseXe&&xeCode==0&&Environment.TickCount64-lastXe>750){
@@ -456,16 +530,17 @@ internal sealed unsafe partial class FrameGeneration
             XeDimensions=code==0?$"{w}×{h} → {outWidth}×{outHeight}":"";
             seenSpatial=fromSpatial;
             xeCode=code;
+            string eng=ActiveUpscalerName;
             XeStatus=code switch{
-                0=>$"XeSS 已接管 · {w}×{h} → {outWidth}×{outHeight} · "+(fromSpatial?"游戏 FSR 通道":"游戏 DLSS 通道"),
-                1=>"XeSS 正在初始化，暂用游戏画面",
-                2=>"XeSS 队列繁忙，暂用游戏画面",
+                0=>$"{eng} 已接管 · {w}×{h} → {outWidth}×{outHeight} · "+(fromSpatial?"游戏 FSR 通道":"游戏 DLSS 通道"),
+                1=>$"{eng} 正在初始化，暂用游戏画面",
+                2=>$"{eng} 队列繁忙，暂用游戏画面",
                 3 when fromSpatial=>$"未匹配缩放前的场景纹理（{w}×{h}），保留游戏画面",
                 3=>"未匹配缩放前的场景纹理，保留游戏画面",
                 4=>$"等待游戏调整尺寸 · 当前 {w}×{h}",
-                -1001=>"该显卡不支持 XeSS",
-                -1002=>"驱动不支持 XeSS",
-                _=>$"XeSS 未接管 · 错误 {code}"
+                -1001=>$"该显卡不支持 {eng}",
+                -1002=>$"驱动不支持 {eng}",
+                _=>$"{eng} 未接管 · 错误 {code}"
             };
             if(code!=2&&(code==0?lastLoggedXe==0:changed)){log(XeStatus);if(code==0)lastLoggedXe=1;}
         }
@@ -482,11 +557,24 @@ internal sealed unsafe partial class FrameGeneration
             var src=*(Texture**)args;var dst=*(Texture**)(args+output);
             uint w=*(uint*)(args+size),h=*(uint*)(args+size+4);
             if(src==null||dst==null||src==dst||
-                !targets.AsSpan(0,Math.Min(targetCount,targets.Length)).Contains((nint)src))
+                (!UseFsr4&&!targets.AsSpan(0,Math.Min(targetCount,targets.Length)).Contains((nint)src)))
                 return ReportXe(3,w,h,false);
             float* j=(float*)(args+jitter),m=(float*)(args+mv);
+            if(xeCode!=0)DescribeXe(dst->D3D11Texture2D);
+            if(UseFsr4){
+                if(fsr4Dir.Length==0)return ReportXe(1,w,h,false);
+                int rc=Fsr4.DispatchDirect(fsr4Dir,(ID3D11Texture2D*)src->D3D11Texture2D,(ID3D11Texture2D*)rt->DepthStencil->D3D11Texture2D,
+                    (ID3D11Texture2D*)rt->Velocity->D3D11Texture2D,(ID3D11Texture2D*)dst->D3D11Texture2D,w,h,j[0],j[1],m[0],m[1],*(byte*)(args+cut),spatialOptions.Sharpness);
+                if(rc==0){
+                    virtualDlssWatchdog.OnEval();
+                    if(fsr4DlssLogCount<4){
+                        fsr4DlssLogCount++;
+                        log($"FSR 4 DLSS 通道帧 #{fsr4DlssLogCount} · {w}×{h} → {outWidth}×{outHeight} · Jitter=({j[0]:+0.000;-0.000},{j[1]:+0.000;-0.000}) · MV=({m[0]:0.#},{m[1]:0.#}) · reset={*(byte*)(args+cut)}");
+                    }
+                }
+                return ReportXe(rc,w,h,false);
+            }
             fixed(nint* sessionPtr=&xeSession)fixed(char* file=xePath){
-                if(xeCode!=0)DescribeXe(dst->D3D11Texture2D);
                 int rc=applyXe(sessionPtr,file,src->D3D11Texture2D,rt->DepthStencil->D3D11Texture2D,
                     rt->Velocity->D3D11Texture2D,dst->D3D11Texture2D,w,h,j[0],j[1],m[0],m[1],*(byte*)(args+cut));
                 return ReportXe(rc,w,h,false);
@@ -631,8 +719,11 @@ internal sealed unsafe partial class FrameGeneration
                 int rc=3;
                 bool chained=chainStep==ChainStep.Ready;
                 if(offscreen){
-                    rc=applyOffscreen(chained||easuResult==1?easuFrame:0,sessionPtr,file,depth,motion,back,
-                        target->D3D11Texture2D,uiDepth->D3D11Texture2D,w,h,reset,spatialOptions.Quality,spatialOptions.Sharpness,&probe);
+                    rc=UseFsr4
+                        ?Fsr4.ApplyOffscreen(fsr4Dir,(ID3D11Texture2D*)depth,(ID3D11Texture2D*)motion,(ID3D11Texture2D*)back,
+                            (ID3D11Texture2D*)target->D3D11Texture2D,(ID3D11Texture2D*)uiDepth->D3D11Texture2D,w,h,reset,spatialOptions.Sharpness)
+                        :applyOffscreen(chained||easuResult==1?easuFrame:0,sessionPtr,file,depth,motion,back,
+                            target->D3D11Texture2D,uiDepth->D3D11Texture2D,w,h,reset,spatialOptions.Quality,spatialOptions.Sharpness,&probe);
                     if(rc==3){
                         // A rejected candidate cannot consume a later direct bind.
                         if(fsrTrace&&probe.Reason!=0)xeUiReject??=Marshal.PtrToStringAnsi(probe.Reason);
@@ -640,31 +731,40 @@ internal sealed unsafe partial class FrameGeneration
                         return;
                     }
                     if(rc==0&&!offscreenReported){
-                        log($"XeSS · 离屏 UI 前输入 {w}×{h} → {dev->Width}×{dev->Height}");
+                        log($"{ActiveUpscalerName} · 离屏 UI 前输入 {w}×{h} → {dev->Width}×{dev->Height}");
                         offscreenReported=true;
                     }
                 }else if((chained||easuResult==1)&&paired&&dev->RequestResolutionChange==0){
-                    rc=applyEasu(easuFrame,sessionPtr,file,depth,motion,target->D3D11Texture2D,
-                        w,h,reset,spatialOptions.Quality,spatialOptions.Sharpness);
+                    rc=UseFsr4
+                        ?Fsr4.ApplyEasu(fsr4Dir,(ID3D11Texture2D*)depth,(ID3D11Texture2D*)motion,(ID3D11Texture2D*)target->D3D11Texture2D,
+                            w,h,reset,spatialOptions.Sharpness)
+                        :applyEasu(easuFrame,sessionPtr,file,depth,motion,target->D3D11Texture2D,
+                            w,h,reset,spatialOptions.Quality,spatialOptions.Sharpness);
                     if(fsrTrace&&(rc==3||rc<0)){
                         if(fsrConfirmed)RejectFsr($"UI 提交 rc={rc}");
                         else legacyReject??=$"UI 提交 rc={rc}";
                     }
                     if(rc<0){
-                        // A failed Xe session is sticky. Retire it before trying
+                        // A failed Xe/FSR session is sticky. Retire it before trying
                         // the legacy source, and never retry EASU in a loop.
                         easuDisabled=true;
                         Volatile.Write(ref easuContext,0);
                         if(xeSession!=0){closeXe(xeSession);xeSession=0;}
-                        log($"XeSS · {(fsrConfirmed?"FSR 入口":chained?"三阶段":"EASU")} 提交失败 {rc}，继续空间追踪");
+                        fsr4?.ReleaseSession();
+                        log($"{ActiveUpscalerName} · {(fsrConfirmed?"FSR 入口":chained?"三阶段":"EASU")} 提交失败 {rc}，继续空间追踪");
                         rc=3;
                     }
                     if(rc==0&&!easuReported){
-                        log($"XeSS · {(fsrConfirmed?"FSR 入口":chained?"三阶段":"EASU")} 放大前输入 {w}×{h} → {dev->Width}×{dev->Height}");
+                        log($"{ActiveUpscalerName} · {(fsrConfirmed?"FSR 入口":chained?"三阶段":"EASU")} 放大前输入 {w}×{h} → {dev->Width}×{dev->Height}");
                         easuReported=true;
                     }
                 }
-                if(rc==3)rc=spatialV6!=null
+                if(rc==3)rc=UseFsr4
+                    ?Fsr4.ReplaceSpatial(fsr4Dir,(ID3D11Texture2D*)depth,(ID3D11Texture2D*)motion,(ID3D11Texture2D*)target->D3D11Texture2D,
+                        w,h,reset,spatialOptions.Sharpness,(ID3D11Texture2D*)t->Prior.Target,(ID3D11ShaderResourceView*)t->Prior.Input,
+                        t->Prior.Viewport,t->Prior.Format,(ID3D11Texture2D*)t->Scene.Target,t->Scene.Viewport,t->Scene.Format,
+                        t->Output,t->Pending,paired)
+                    :spatialV6!=null
                     ?spatialV6(sessionPtr,file,depth,motion,target->D3D11Texture2D,w,h,reset,spatialOptions.Quality,spatialOptions.Sharpness,t,&probe,paired?1:0)
                     :spatialV5!=null
                     ?spatialV5(sessionPtr,file,depth,motion,target->D3D11Texture2D,w,h,reset,spatialOptions.Quality,spatialOptions.Sharpness,pass,&probe,paired?1:0)

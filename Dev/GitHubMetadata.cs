@@ -21,7 +21,7 @@ internal static class GitHubMetadata
             if(!map.TryGetValue(repo,out var entry)||entry?.Tag is not {Length:>0} tag||
                 !Version.TryParse(tag.TrimStart('v'),out var version)||tag!="v"+version&&tag!=version.ToString()||
                 entry.Files==null||entry.Files.Count==0||entry.Files.Values.Any(a=>a?.Sha is not {Length:40}||
-                !a.Sha.All(Uri.IsHexDigit)||a.Size is <100000 or >268435456))throw new JsonException();
+                !a.Sha.All(Uri.IsHexDigit)||a.Size is <10000 or >268435456))throw new JsonException();
         }
         return map;
     }
@@ -58,7 +58,9 @@ internal static class GitHubMetadata
     internal static async Task<(Release Data,bool Offline)> Get(HttpClient client,string root,string repo,CancellationToken ct){
         var (map,offline)=await Index(client,root,ct);
         var entry=map[repo];
-        if(Embedded.TryGetValue(repo,out var floor)&&RuntimeCatalog.Older(entry.Tag.TrimStart('v'),floor.Tag.TrimStart('v')))
+        if(Embedded.TryGetValue(repo,out var floor)&&
+            (RuntimeCatalog.Older(entry.Tag.TrimStart('v'),floor.Tag.TrimStart('v'))||
+             (entry.Tag==floor.Tag&&floor.Files.Keys.Any(k=>!entry.Files.ContainsKey(k)))))
             return (floor,true);
         return (entry,offline);
     }
